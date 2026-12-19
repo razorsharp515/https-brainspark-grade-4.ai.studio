@@ -81,6 +81,14 @@
           "type": "object",
           "description": "SmartScore (0-100) and attempt stats keyed by skill ID."
         },
+        "avatarWardrobe": {
+          "type": "object",
+          "description": "Selected cosmetic loadout and voice preference for Kai the study buddy."
+        },
+        "rewardsState": {
+          "type": "object",
+          "description": "Daily quests, streak freeze shields, mystery picture board progress, and defeated bosses."
+        },
         "createdAt": {
           "type": "string",
           "format": "date-time",
