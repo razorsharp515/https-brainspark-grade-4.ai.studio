@@ -1,6 +1,8 @@
 {
-  "name": "BrainSpark Grade 4",
+  "name": "Remix BrainSpark Grade 4",
   "description": "An ad-free, laptop-optimized interactive CBSE/ICSE Grade 4 study workspace with dynamic Gemini questions, step-by-step Hint Coach, digital scratchpad, 60-second arcade rewards, and PIN-protected Parent Mode with worksheet scanning.",
-  "requestFramePermissions": [],
-  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+  "requestFramePermissions": ["microphone"],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
 }

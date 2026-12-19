@@ -58,6 +58,40 @@ service cloud.firestore {
         && m.patternDash is number && m.patternDash >= 0 && m.patternDash <= 100000;
     }
 
+    function isValidAvatarWardrobe(w) {
+      return w is map
+        && w.keys().hasAll(['outfitId', 'headwearId', 'accessoryId', 'voiceEnabled'])
+        && w.keys().hasOnly(['outfitId', 'headwearId', 'accessoryId', 'voiceEnabled'])
+        && w.outfitId is string && w.outfitId in ['classic', 'varsity', 'sunset', 'mint_tech']
+        && w.headwearId is string && w.headwearId in ['none', 'cap', 'headphones', 'bucket', 'crown']
+        && w.accessoryId is string && w.accessoryId in ['none', 'shades', 'gold_chain', 'backpack', 'spark_aura']
+        && w.voiceEnabled is bool;
+    }
+
+    function isValidRewardsState(r) {
+      return r is map
+        && r.keys().hasAll([
+          'questDate', 'lastActiveDate', 'streakFreezes', 'dailyQuests',
+          'mysteryThemeId', 'tileFlipsAvailable', 'revealedTiles',
+          'completedThemes', 'defeatedBosses', 'correctTowardTile'
+        ])
+        && r.keys().hasOnly([
+          'questDate', 'lastActiveDate', 'streakFreezes', 'dailyQuests',
+          'mysteryThemeId', 'tileFlipsAvailable', 'revealedTiles',
+          'completedThemes', 'defeatedBosses', 'correctTowardTile'
+        ])
+        && r.questDate is string && r.questDate.size() == 10 && r.questDate.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$')
+        && r.lastActiveDate is string && r.lastActiveDate.size() == 10 && r.lastActiveDate.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$')
+        && r.streakFreezes is number && r.streakFreezes >= 0 && r.streakFreezes <= 2
+        && r.dailyQuests is list && r.dailyQuests.size() == 3
+        && r.mysteryThemeId is string && r.mysteryThemeId in ['space_rover', 'rainforest', 'coral_reef']
+        && r.tileFlipsAvailable is number && r.tileFlipsAvailable >= 0 && r.tileFlipsAvailable <= 200
+        && r.revealedTiles is list && r.revealedTiles.size() <= 16
+        && r.completedThemes is list && r.completedThemes.size() <= 3
+        && r.defeatedBosses is list && r.defeatedBosses.size() <= 3
+        && r.correctTowardTile is number && r.correctTowardTile >= 0 && r.correctTowardTile <= 1;
+    }
+
     function isValidUserProgress(data, userId) {
       return data.keys().hasAll([
         'ownerId', 'xp', 'totalAnswered', 'totalCorrect', 'streakToGame',
@@ -69,7 +103,7 @@ service cloud.firestore {
         'ownerId', 'displayName', 'xp', 'totalAnswered', 'totalCorrect', 'streakToGame',
         'consecutiveCorrect', 'consecutiveWrong', 'dailyGoal', 'dailyAnswered',
         'dailyDate', 'dayStreak', 'parentPin', 'soundEnabled',
-        'difficultyBySubject', 'highScores', 'skillMastery', 'createdAt', 'updatedAt'
+        'difficultyBySubject', 'highScores', 'skillMastery', 'avatarWardrobe', 'rewardsState', 'createdAt', 'updatedAt'
       ])
       && data.ownerId is string && data.ownerId == userId && data.ownerId == request.auth.uid
       && (!('displayName' in data) || (data.displayName is string && data.displayName.size() <= 80))
@@ -88,6 +122,8 @@ service cloud.firestore {
       && isValidDifficultyMap(data.difficultyBySubject)
       && isValidHighScoresMap(data.highScores)
       && data.skillMastery is map && data.skillMastery.size() <= 40
+      && (!('avatarWardrobe' in data) || isValidAvatarWardrobe(data.avatarWardrobe))
+      && (!('rewardsState' in data) || isValidRewardsState(data.rewardsState))
       && data.createdAt is timestamp
       && data.updatedAt is timestamp;
     }
@@ -154,7 +190,7 @@ service cloud.firestore {
             'displayName', 'xp', 'totalAnswered', 'totalCorrect', 'streakToGame',
             'consecutiveCorrect', 'consecutiveWrong', 'dailyGoal', 'dailyAnswered',
             'dailyDate', 'dayStreak', 'soundEnabled', 'difficultyBySubject',
-            'highScores', 'skillMastery', 'updatedAt'
+            'highScores', 'skillMastery', 'avatarWardrobe', 'rewardsState', 'updatedAt'
           ])
           || incoming().diff(existing()).affectedKeys().hasOnly(['parentPin', 'updatedAt'])
         );

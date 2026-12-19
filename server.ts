@@ -14,10 +14,10 @@ app.use(express.json({ limit: '12mb' }));
 const QUESTION_MODEL = 'gemini-helium';
 const FAST_MODEL = 'gemini-helium';
 
-// Simple per-IP in-memory rate limiter (35 Gemini requests per minute per client)
+// Simple per-IP in-memory rate limiter (50 Gemini requests per minute per client)
 const rateBuckets = new Map<string, { count: number; resetAt: number }>();
 const RATE_WINDOW_MS = 60_000;
-const RATE_MAX_REQ = 35;
+const RATE_MAX_REQ = 50;
 
 function geminiRateLimit(req: Request, res: Response, next: NextFunction): void {
   const key = req.ip || 'local';
@@ -39,15 +39,41 @@ function geminiRateLimit(req: Request, res: Response, next: NextFunction): void 
   next();
 }
 
+let cachedGeminiClient: GoogleGenAI | null = null;
+let cachedGeminiKey = '';
+let cachedAudioClient: GoogleGenAI | null = null;
+let cachedAudioKey = '';
+
 function getGeminiClient(): GoogleGenAI | null {
   const apiKey = process.env.GEMINI_API_KEY?.trim();
   if (!apiKey || apiKey === 'MY_GEMINI_API_KEY') {
     return null;
   }
-  return new GoogleGenAI({
-    apiKey,
-    httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
-  });
+  if (!cachedGeminiClient || cachedGeminiKey !== apiKey) {
+    cachedGeminiKey = apiKey;
+    cachedGeminiClient = new GoogleGenAI({
+      apiKey,
+      httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
+    });
+  }
+  return cachedGeminiClient;
+}
+
+// Audio transcription and TTS require v1beta (SDK 3.0+ defaults to v1).
+function getAudioGeminiClient(): GoogleGenAI | null {
+  const apiKey = process.env.GEMINI_API_KEY?.trim();
+  if (!apiKey || apiKey === 'MY_GEMINI_API_KEY') {
+    return null;
+  }
+  if (!cachedAudioClient || cachedAudioKey !== apiKey) {
+    cachedAudioKey = apiKey;
+    cachedAudioClient = new GoogleGenAI({
+      apiKey,
+      apiVersion: 'v1beta',
+      httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
+    });
+  }
+  return cachedAudioClient;
 }
 
 function getErrorStatus(err: unknown): number {
@@ -185,27 +211,6 @@ const EXPLAIN_SCHEMA = {
   required: ['strongReasoning', 'bonusXp', 'feedback'],
 };
 
-const BOT_CHAT_SCHEMA = {
-  type: 'object',
-  properties: {
-    reply: {
-      type: 'string',
-      description: 'Short, friendly, upbeat reply from Sparky the blocky robot buddy (1-3 short sentences max, easy for an 8-year-old)',
-    },
-    mood: {
-      type: 'string',
-      enum: ['thinking', 'explain', 'celebrate'],
-      description: 'Avatar expression matching the reply tone',
-    },
-    steps: {
-      type: 'array',
-      items: { type: 'string' },
-      description: 'For walkthrough mode only: 3 to 5 clear, bite-sized numbered explanation steps. For clue/first_step/followup return an empty array []',
-    },
-  },
-  required: ['reply', 'mood', 'steps'],
-};
-
 const SUBJECT_PROMPTS: Record<string, string> = {
   math: 'Grade 4 Mathematics & Logic (Indian CBSE/ICSE syllabus: multi-digit operations, fractions, patterns, time & calendar, perimeter & shapes, money in ₹, and practical word problems)',
   english: 'Grade 4 English Grammar & Comprehension (Indian CBSE/ICSE syllabus: nouns, pronouns, verbs & tenses, adjectives, adverbs, articles, prepositions, punctuation, synonyms/antonyms, or short comprehension passage)',
@@ -270,11 +275,13 @@ Quality rules:
 - If no reading passage is needed, set "passage" to "".`;
 
   try {
+    const thinkingLevel = difficulty === 3 ? 'medium' : 'low';
     const interaction = await ai.interactions.create({
       model: QUESTION_MODEL,
       input: prompt,
       system_instruction:
-        'You are an expert Indian CBSE/ICSE Grade 4 educator creating verified, age-appropriate quiz questions.',
+        'You are an expert Indian CBSE/ICSE Grade 4 educator creating verified, age-appropriate quiz questions. Keep JSON concise and accurate.',
+      generation_config: { thinking_level: thinkingLevel },
       response_format: {
         type: 'text',
         mime_type: 'application/json',
@@ -512,9 +519,113 @@ Evaluate warmly:
   }
 });
 
-app.post('/api/gemini/bot-chat', geminiRateLimit, async (req, res) => {
+app.post('/api/gemini/doubt', geminiRateLimit, async (req, res) => {
   const ai = getGeminiClient();
   if (!ai) {
+    res.status(503).json({
+      error: 'Gemini API key is not configured on the server. Add GEMINI_API_KEY in Settings > Secrets.',
+      code: 'GEMINI_NOT_CONFIGURED',
+    });
+    return;
+  }
+
+  const doubt = typeof req.body?.doubt === 'string' ? req.body.doubt.trim().slice(0, 400) : '';
+  const question = req.body?.question;
+  const submitted = Boolean(req.body?.submitted);
+  const selectedOption =
+    typeof req.body?.selectedOption === 'number' && req.body.selectedOption >= 0 && req.body.selectedOption <= 3
+      ? req.body.selectedOption
+      : null;
+  const rawHistory = Array.isArray(req.body?.history) ? req.body.history.slice(-6) : [];
+
+  if (!doubt) {
+    res.status(400).json({ error: 'Please type your question for your study buddy.' });
+    return;
+  }
+
+  const hasQuestionContext = Boolean(question && typeof question.question === 'string');
+  const optionsList =
+    hasQuestionContext && Array.isArray(question.options)
+      ? question.options
+          .slice(0, 4)
+          .map((opt: unknown, i: number) => `${i + 1}) ${String(opt)}`)
+          .join('  |  ')
+      : '';
+  const correctIdx =
+    hasQuestionContext && typeof question.correctIndex === 'number'
+      ? Math.min(3, Math.max(0, question.correctIndex))
+      : 0;
+  const correctOptionText =
+    hasQuestionContext && Array.isArray(question.options) ? String(question.options[correctIdx] ?? '') : '';
+
+  const contextLines: string[] = [];
+  if (hasQuestionContext) {
+    contextLines.push(`Subject: ${String(question.subject || 'Grade 4')} | Topic: ${String(question.topic || 'Practice')}`);
+    if (question.passage) {
+      contextLines.push(`Passage: "${String(question.passage).slice(0, 600)}"`);
+    }
+    contextLines.push(`Current Question: ${String(question.question).slice(0, 500)}`);
+    if (optionsList) contextLines.push(`Options: ${optionsList}`);
+    if (submitted) {
+      contextLines.push(`Status: Student has already submitted. Correct answer is Option ${correctIdx + 1}: "${correctOptionText}".`);
+      if (selectedOption !== null && Array.isArray(question.options)) {
+        contextLines.push(`Student chose Option ${selectedOption + 1}: "${String(question.options[selectedOption] ?? '')}".`);
+      }
+      if (question.workedExample) {
+        contextLines.push(`Reference Steps: ${String(question.workedExample).slice(0, 400)}`);
+      }
+    } else {
+      contextLines.push(
+        `Status: Student has NOT submitted yet. [Private teacher context: correct answer is "${correctOptionText}". Do NOT reveal the final answer or option number! Guide them clearly step by step so they can solve it themselves.]`
+      );
+    }
+  }
+
+  const historyText = rawHistory
+    .filter(
+      (item: { role?: unknown; text?: unknown }) =>
+        (item?.role === 'user' || item?.role === 'assistant') && typeof item?.text === 'string'
+    )
+    .map(
+      (item: { role: 'user' | 'assistant'; text: string }) =>
+        `${item.role === 'user' ? 'Student' : 'Buddy'}: ${item.text.trim().slice(0, 350)}`
+    )
+    .join('\n');
+
+  const prompt = `${contextLines.length > 0 ? `--- CURRENT STUDY CONTEXT ---\n${contextLines.join('\n')}\n---\n\n` : ''}${
+    historyText ? `Recent chat:\n${historyText}\n\n` : ''
+  }Student's doubt: "${doubt}"
+
+Reply in a friendly, cool, encouraging voice suited for an 8-year-old Indian CBSE/ICSE Grade 4 student:
+- Keep it short, clear, and accurate (2-5 crisp sentences or short numbered steps).
+- Use simple everyday Indian examples (₹, cricket, mangoes, notebooks) if helpful.
+- Never use heavy markdown headers. Clean plain text with short line breaks is best.`;
+
+  try {
+    const interaction = await ai.interactions.create({
+      model: FAST_MODEL,
+      input: prompt,
+      system_instruction:
+        'You are Kai, a cool, supportive Roblox-style Grade 4 study buddy and doubt solver for Indian CBSE/ICSE students. Give crystal-clear, accurate, age-appropriate explanations. Before a student submits an answer, teach the method and give helpful clues without spoiling the final answer option.',
+      generation_config: { thinking_level: 'low' },
+      store: false,
+    });
+
+    const reply = interaction.output_text?.trim();
+    if (!reply) {
+      res.status(502).json({ error: 'Could not think of a reply right now. Please try again.' });
+      return;
+    }
+
+    res.json({ reply });
+  } catch (err) {
+    res.status(getErrorStatus(err)).json({ error: getSafeErrorMessage(err) });
+  }
+});
+
+app.post('/api/gemini/speak', geminiRateLimit, async (req, res) => {
+  const audioAi = getAudioGeminiClient();
+  if (!audioAi) {
     res.status(503).json({
       error: 'Gemini API key is not configured on the server.',
       code: 'GEMINI_NOT_CONFIGURED',
@@ -522,130 +633,100 @@ app.post('/api/gemini/bot-chat', geminiRateLimit, async (req, res) => {
     return;
   }
 
-  const question = req.body?.question;
-  if (!question || typeof question.question !== 'string' || !Array.isArray(question.options)) {
-    res.status(400).json({ error: 'Invalid question payload for Sparky.' });
+  const rawText = typeof req.body?.text === 'string' ? req.body.text.trim() : '';
+  const cleanedText = rawText.replace(/\s+/g, ' ').slice(0, 650);
+  if (!cleanedText) {
+    res.status(400).json({ error: 'No text provided to speak.' });
     return;
   }
 
-  const allowedModes = ['clue', 'strategy', 'first_step', 'walkthrough', 'followup'];
-  const mode = allowedModes.includes(req.body?.mode) ? req.body.mode : 'clue';
-  const submitted = Boolean(req.body?.submitted);
-  const selectedIdx =
-    typeof req.body?.selectedOptionIndex === 'number' &&
-    req.body.selectedOptionIndex >= 0 &&
-    req.body.selectedOptionIndex < question.options.length
-      ? req.body.selectedOptionIndex
-      : null;
-  const userMessage =
-    typeof req.body?.userMessage === 'string' ? req.body.userMessage.trim().slice(0, 300) : '';
-  const history = Array.isArray(req.body?.history)
-    ? req.body.history
-        .slice(-6)
-        .filter(
-          (h: unknown) =>
-            h &&
-            typeof h === 'object' &&
-            typeof (h as { text?: unknown }).text === 'string'
-        )
-        .map(
-          (h: { role?: string; text: string }) =>
-            `${h.role === 'kid' ? 'Student' : 'Sparky'}: ${h.text.slice(0, 240)}`
-        )
-        .join('\n')
-    : '';
-
-  const optionsText = question.options
-    .slice(0, 4)
-    .map((o: unknown, i: number) => `(${i + 1}) ${String(o)}`)
-    .join(' | ');
-  const correctIdx = Math.min(3, Math.max(0, Number(question.correctIndex) || 0));
-  const correctText = String(question.options[correctIdx] ?? '');
-  const selectedText = selectedIdx !== null ? String(question.options[selectedIdx] ?? '') : '';
-
-  const allowAnswerReveal = submitted || mode === 'walkthrough';
-  const spoilerRule = allowAnswerReveal
-    ? `You MAY reveal and explain the final correct answer (#${correctIdx + 1}: "${correctText}").`
-    : `STRICT NO-SPOILER RULE: Do NOT say the final answer, do NOT quote "${correctText}", do NOT say the option number #${correctIdx + 1}, and do NOT narrow down to a single choice!`;
-
-  let modeInstruction = '';
-  if (mode === 'clue') {
-    modeInstruction =
-      'Rung 1 (Visual Nudge): Give ONE tiny, playful sentence pointing the child’s eyes to the right clue or diagram. Do NOT show numbers or formulas. Return steps: [].';
-  } else if (mode === 'strategy') {
-    modeInstruction =
-      'Rung 2 (Strategy Clue): Name the rule or suggest what to sketch on the scratchpad in 1-2 short sentences without doing the calculation. Return steps: [].';
-  } else if (mode === 'first_step') {
-    modeInstruction =
-      'Give ONLY the first concrete action the student can try on their scratchpad right now (1-2 short sentences). Return steps: [].';
-  } else if (mode === 'walkthrough') {
-    modeInstruction = `Walk through the FULL solution step by step for an 8-year-old!
-- Put a warm 1-sentence intro in "reply" (e.g., "No worries! Let's build the answer together, brick by brick!").
-- Put 3 to 5 super clear, bite-sized steps in "steps" ending with the final answer clearly stated.
-- Set mood to "explain".`;
-  } else {
-    modeInstruction = `Answer the student's follow-up question warmly and clearly in 1-3 short sentences!
-Student asked: "${userMessage || 'Can you explain that simply?'}"
-${
-  selectedIdx !== null && selectedIdx !== correctIdx && allowAnswerReveal
-    ? `If helpful, kindly explain why their pick ("${selectedText}") isn't quite right and gently point toward "${correctText}".`
-    : selectedIdx !== null && !allowAnswerReveal
-      ? `The student is currently thinking about option #${selectedIdx + 1} ("${selectedText}") — nudge their thinking kindly without spoiling the answer!`
-      : ''
-}
-Return steps: [].`;
-  }
-
-  const prompt = `${question.passage ? `Passage: "${String(question.passage)}"\n` : ''}Topic: ${String(question.topic || 'Grade 4 Practice')}
-Question: ${question.question}
-Options: ${optionsText}
-Correct option: #${correctIdx + 1}: "${correctText}"
-${selectedIdx !== null ? `Student picked: #${selectedIdx + 1}: "${selectedText}"` : 'Student has not picked yet.'}
-${question.workedExample ? `Reference worked example:\n${String(question.workedExample)}` : ''}
-${history ? `Recent chat:\n${history}` : ''}
-
-${spoilerRule}
-${modeInstruction}`;
+  const style =
+    typeof req.body?.style === 'string' && req.body.style.trim()
+      ? req.body.style.trim().slice(0, 120)
+      : 'Friendly, upbeat young study buddy explaining clearly to an 8-year-old student';
 
   try {
-    const interaction = await ai.interactions.create({
-      model: FAST_MODEL,
-      input: prompt,
-      system_instruction:
-        'You are Sparky, a cheerful, blocky toy-robot study buddy for an 8-year-old Grade 4 student in India. You talk with upbeat kid-friendly energy (occasional playful robot charm like "Beep-boop!" or "brick by brick!", never annoying), use simple words, Indian context (₹, metres) when relevant, and short sentences. Never say "Roblox".',
-      generation_config: { thinking_level: 'low' },
-      response_format: {
-        type: 'text',
-        mime_type: 'application/json',
-        schema: BOT_CHAT_SCHEMA,
+    const interaction = await audioAi.interactions.create({
+      model: 'gemini-3.8-flash-lite-tts',
+      input: [
+        {
+          type: 'text',
+          text: cleanedText,
+          annotations: [
+            {
+              type: 'speech_metadata',
+              style,
+            },
+          ],
+        },
+      ],
+      response_format: { type: 'audio' },
+      generation_config: {
+        speech_config: [
+          {
+            language: 'en-US',
+            voice: 'Puck',
+          },
+        ],
       },
       store: false,
     });
 
-    const jsonText = interaction.output_text?.trim();
-    if (!jsonText) {
-      res.status(502).json({ error: 'Sparky stayed quiet for a second. Try again!' });
+    const audio = interaction.output_audio;
+    if (!audio?.data) {
+      res.status(502).json({ error: 'Could not synthesize voice audio right now.' });
       return;
     }
 
-    const parsed = JSON.parse(jsonText);
-    const mood = ['thinking', 'explain', 'celebrate'].includes(parsed.mood)
-      ? parsed.mood
-      : mode === 'clue'
-        ? 'thinking'
-        : 'explain';
-    const steps = Array.isArray(parsed.steps)
-      ? parsed.steps
-          .map((s: unknown) => String(s).trim())
-          .filter(Boolean)
-          .slice(0, 6)
-      : [];
-
     res.json({
-      reply: String(parsed.reply || "Let's tackle this one small step at a time!").trim(),
-      mood,
-      steps,
+      audioBase64: audio.data,
+      mimeType: audio.mime_type || 'audio/wav',
     });
+  } catch (err) {
+    res.status(getErrorStatus(err)).json({ error: getSafeErrorMessage(err) });
+  }
+});
+
+app.post('/api/gemini/transcribe', geminiRateLimit, async (req, res) => {
+  const audioAi = getAudioGeminiClient();
+  if (!audioAi) {
+    res.status(503).json({
+      error: 'Gemini API key is not configured on the server.',
+      code: 'GEMINI_NOT_CONFIGURED',
+    });
+    return;
+  }
+
+  const audioBase64 = typeof req.body?.audioBase64 === 'string' ? req.body.audioBase64.trim() : '';
+  const rawMime = typeof req.body?.mimeType === 'string' ? req.body.mimeType.trim().toLowerCase() : 'audio/webm';
+  const baseMime = rawMime.split(';')[0].trim();
+  const allowedMimes = ['audio/webm', 'audio/mp4', 'audio/ogg', 'audio/wav', 'audio/mpeg', 'audio/mp3'];
+  const mimeType = allowedMimes.includes(baseMime) ? baseMime : 'audio/webm';
+
+  if (!audioBase64) {
+    res.status(400).json({ error: 'No audio recording received.' });
+    return;
+  }
+
+  try {
+    const interaction = await audioAi.interactions.create({
+      model: 'gemini-3.5-transcribe',
+      input: [
+        {
+          type: 'audio',
+          data: audioBase64,
+          mime_type: mimeType,
+        },
+        {
+          type: 'text',
+          text: 'Transcribe this child student question accurately into plain English text. Return only the spoken words.',
+        },
+      ],
+      store: false,
+    });
+
+    const transcript = interaction.output_text?.trim() || '';
+    res.json({ text: transcript });
   } catch (err) {
     res.status(getErrorStatus(err)).json({ error: getSafeErrorMessage(err) });
   }
